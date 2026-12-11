@@ -56,6 +56,9 @@ use base 'RT::Record';
 require RT::User;
 require RT::Util;
 
+use Digest::SHA ();
+use Encode ();
+
 =head1 NAME
 
 RT::AuthToken - Represents an authentication token for a user
@@ -88,7 +91,7 @@ An optional date for when this token should expire.
 
 Returns a tuple of (status, msg) on failure and (id, msg, authstring) on
 success. Note that this is the only time the authstring will be directly
-readable (as it is stored in the database hashed like a password, so use
+readable (it is stored in the database only as a SHA-256 digest), so use
 this opportunity to capture it.
 
 =cut
@@ -118,10 +121,6 @@ sub Create {
     }
 
     my $crypted = $self->_CryptToken($token);
-    unless ( defined $crypted ) {
-        RT->Logger->error("Couldn't hash an auth token for user $args{Owner}");
-        return (0, $self->loc("Could not generate a secure token"));
-    }
 
     # delete Expires arg if it is empty
     delete $args{Expires} unless $args{Expires};
@@ -237,7 +236,13 @@ sub ParseAuthString {
 =head2 IsToken
 
 Analogous to L<RT::User/IsPassword>, without all of the legacy password
-forms.
+forms. Returns true if VALUE is this token's secret and the token has not
+expired.
+
+Tokens are stored as C<!sha256!> followed by the hex SHA-256 digest of the
+secret. Tokens stored by older versions of RT as bcrypt hashes are still
+accepted, and are rewritten in the SHA-256 form the first time they are
+successfully checked.
 
 =cut
 
@@ -261,32 +266,32 @@ sub IsToken {
 
     my $stored = $self->__Value('Token');
 
-    # If it's a new-style (>= RT 4.0) password, it starts with a '!'
+    # Stored tokens have the form !method!...
     my (undef, $method, @rest) = split /!/, $stored;
-    if ($method eq "bcrypt") {
-        if (RT::Util->can('constant_time_eq')) {
-            return 0 unless RT::Util::constant_time_eq(
-                $self->_CryptToken_bcrypt($value, @rest),
-                $stored,
-            );
-        } else {
-            return 0 unless $self->_CryptToken_bcrypt($value, @rest) eq $stored;
-        }
-        # Upgrade to a larger number of rounds if necessary
-        return 1 unless $rest[0] < RT->Config->Get('BcryptCost');
+    $method //= '';
+    if ($method eq "sha256") {
+        my $digest = $self->_CryptToken_sha256_hex($value);
+
+        # A well-formed stored digest is always 64 hex characters;
+        # constant_time_eq dies on a length mismatch, so reject a
+        # malformed row up front. Its length is not secret.
+        return 0 unless defined $rest[0] && length $rest[0] == length $digest;
+        return RT::Util::constant_time_eq( $digest, $rest[0] ) ? 1 : 0;
+    }
+    elsif ($method eq "bcrypt") {
+        return 0 unless RT::Util::constant_time_eq(
+            $self->_CryptToken_bcrypt($value, @rest),
+            $stored,
+        );
     }
     else {
         $RT::Logger->warn("Unknown hash method $method");
         return 0;
     }
 
-    # We got here by validating successfully, but with a legacy
-    # password form.  Update to the most recent form.
-    # The token was valid; if it cannot be rehashed right now, leave it in its
-    # old form rather than replacing a working token with nothing.
-    if ( defined( my $rehashed = $self->_CryptToken($value) ) ) {
-        $self->_Set( Field => 'Token', Value => $rehashed );
-    }
+    # A valid legacy bcrypt token: rewrite it as SHA-256, whatever its cost,
+    # so later checks skip bcrypt entirely.
+    $self->_Set( Field => 'Token', Value => $self->_CryptToken($value) );
     return 1;
 }
 
@@ -382,14 +387,25 @@ sub _BuildAuthString {
     return $version . '-' . $userid . '-' . $token;
 }
 
+# Only used to verify legacy bcrypt rows; see IsToken.
 sub _CryptToken_bcrypt {
     my $self = shift;
     return $self->CurrentUser->UserObj->_GeneratePassword_bcrypt(@_);
 }
 
+sub _CryptToken_sha256_hex {
+    my $self  = shift;
+    my $value = shift;
+
+    # No salt and no key stretching: a token is 128 random bits, so it can't
+    # be guessed or found in a precomputed table, and a slow hash adds nothing.
+    return Digest::SHA::sha256_hex( Encode::encode( 'UTF-8', $value ) );
+}
+
 sub _CryptToken {
-    my $self = shift;
-    return $self->_CryptToken_bcrypt(@_);
+    my $self  = shift;
+    my $value = shift;
+    return join '!', '', 'sha256', $self->_CryptToken_sha256_hex($value);
 }
 
 sub Table { "AuthTokens" }

@@ -108,9 +108,14 @@ C<ManageAuthTokens>, you may generate, modify, and revoke tokens for
 other users as well by visiting Admin -> Users -> Select -> (user) ->
 Auth Tokens.
 
-Authentication tokens are stored securely (hashed and salted) in the
-database just like passwords, and so cannot be recovered after they are
-generated.
+Authentication tokens are stored in the database only as a SHA-256 digest,
+which can't be reversed, so a token cannot be recovered after it is
+generated. Unlike passwords, tokens are not salted or hashed with bcrypt:
+each token is 128 random bits, so it can't be guessed or looked up in a
+precomputed table, and a deliberately slow hash would only make every
+request slower. Tokens created by older versions of RT, which were stored
+with bcrypt, keep working and are converted to SHA-256 the first time each
+one is used.
 
 =head2 Expires Date
 
